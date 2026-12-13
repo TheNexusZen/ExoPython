@@ -1,6 +1,7 @@
 from . import _state
 from .binary import BinaryWriter, parse_color
 from .constants import DynamicType, StaticType
+from .exolvl import types as p
 
 _STATIC_TO_VAR_DYNAMIC = {
     StaticType.Bool: DynamicType.BoolVariable,
@@ -158,20 +159,45 @@ class NovaValue:
             "sub_values": [v.to_dict() for v in self.sub_values] if self.sub_values is not None else None,
         }
 
+    def to_port(self) -> p.NovaValue:
+        sub_values = None
+        if self.sub_values is not None:
+            sub_values = [
+                (value if isinstance(value, NovaValue) else as_nova(value)).to_port()
+                for value in self.sub_values
+            ]
+        return p.NovaValue(
+            dynamic_type=p.DynamicType(self.dynamic_type),
+            bool_value=self.bool_value,
+            int_value=self.int_value,
+            float_value=self.float_value,
+            string_value=self.string_value,
+            color_value=p.Color(*self.color_value),
+            vector_value=p.Vec2(*self.vector_value),
+            unknown5=self.unknown5,
+            int_list_value=None if self.int_list_value is None else list(self.int_list_value),
+            unknown6=self.unknown6,
+            sub_values=sub_values,
+        )
+
+    @classmethod
+    def from_port(cls, value: p.NovaValue) -> "NovaValue":
+        return cls(
+            value.dynamic_type.value,
+            bool_value=value.bool_value,
+            int_value=value.int_value,
+            float_value=value.float_value,
+            string_value=value.string_value,
+            color_value=(value.color_value.r, value.color_value.g, value.color_value.b, value.color_value.a),
+            vector_value=(value.vector_value.x, value.vector_value.y),
+            int_list_value=None if value.int_list_value is None else list(value.int_list_value),
+            sub_values=None if value.sub_values is None else [cls.from_port(v) for v in value.sub_values],
+            unknown5=value.unknown5,
+            unknown6=value.unknown6,
+        )
+
     def _write_to(self, w: BinaryWriter, ver: int = 23):
-        w.write_i32(self.dynamic_type)
-        w.write_bool(self.bool_value)
-        w.write_i32(self.int_value)
-        w.write_f32(self.float_value)
-        w.write_option(self.string_value, w.write_str)
-        w.write_color(self.color_value)
-        w.write_vec2(self.vector_value)
-        if ver >= 19:
-            w.write_raw(self.unknown5)
-        w.write_option(self.int_list_value, lambda lst: w.write_vec(lst, w.write_i32))
-        if ver >= 19:
-            w.write_raw(self.unknown6)
-        w.write_option(self.sub_values, lambda lst: w.write_vec(lst, lambda v: v._write_to(w, ver)))
+        self.to_port().write(w)
 
 
 class _ExprMixin:
@@ -205,13 +231,27 @@ class Variable(_ExprMixin):
             "initial_value": self.initial_value.to_dict(),
         }
 
+    def to_port(self) -> p.Variable:
+        return p.Variable(
+            variable_id=p.VariableId(self.variable_id),
+            name=self.name,
+            static_type=p.StaticType(self.static_type),
+            unknown4=self.unknown4,
+            initial_value=self.initial_value.to_port(),
+        )
+
+    @classmethod
+    def from_port(cls, value: p.Variable) -> "Variable":
+        return cls(
+            value.variable_id.value,
+            value.name,
+            value.static_type.value,
+            NovaValue.from_port(value.initial_value),
+            unknown4=value.unknown4,
+        )
+
     def _write_to(self, w: BinaryWriter, ver: int = 23):
-        w.write_i32(self.variable_id)
-        w.write_str(self.name)
-        w.write_i32(self.static_type)
-        if ver >= 23:
-            w.write_raw(self.unknown4)
-        self.initial_value._write_to(w, ver)
+        self.to_port().write(w)
 
 
 class Parameter(_ExprMixin):
@@ -230,11 +270,25 @@ class Parameter(_ExprMixin):
             "default_value": self.default_value.to_dict(),
         }
 
+    def to_port(self) -> p.Parameter:
+        return p.Parameter(
+            parameter_id=p.ParameterId(self.parameter_id),
+            name=self.name,
+            static_type=p.StaticType(self.static_type),
+            default_value=self.default_value.to_port(),
+        )
+
+    @classmethod
+    def from_port(cls, value: p.Parameter) -> "Parameter":
+        return cls(
+            value.parameter_id.value,
+            value.name,
+            value.static_type.value,
+            NovaValue.from_port(value.default_value),
+        )
+
     def _write_to(self, w: BinaryWriter, ver: int = 23):
-        w.write_i32(self.parameter_id)
-        w.write_str(self.name)
-        w.write_i32(self.static_type)
-        self.default_value._write_to(w, ver)
+        self.to_port().write(w)
 
 
 def as_nova(val):
