@@ -35,6 +35,10 @@ class Reader:
             raise Io(f"unexpected end of file: wanted {n} bytes, got {len(data)}")
         return data
 
+    @property
+    def pos(self) -> int:
+        return self._stream.tell()
+
 
 class Writer:
     """A small wrapper around a binary stream used by all ``write`` methods."""

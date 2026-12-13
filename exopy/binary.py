@@ -1,12 +1,47 @@
-import struct
+"""Compatibility layer over the faithful ``exolvl`` binary primitives.
+
+ExoPython historically exposed ``BinaryWriter``/``BinaryReader`` classes.  They
+now delegate every primitive to :mod:`exopy.exolvl.binary`, so the Rust port is
+the single implementation of the wire format.  The wrappers also implement the
+small ``read_exact``/``write`` protocol the port's type classes expect, which
+lets those classes read from and write to ExoPython objects directly.
+"""
+
+from __future__ import annotations
+
 import time
+
+from .exolvl.binary import (
+    Reader as _Reader,
+    Writer as _Writer,
+    read_bool,
+    read_bytes,
+    read_f32,
+    read_i32,
+    read_i64,
+    read_option,
+    read_string,
+    read_u8,
+    read_varint,
+    read_vec,
+    write_bool,
+    write_bytes,
+    write_f32,
+    write_i32,
+    write_i64,
+    write_option,
+    write_string,
+    write_u8,
+    write_varint,
+    write_vec,
+)
 
 _CS_EPOCH_TICKS = 621355968000000000
 _CS_KIND_UTC = 1 << 62
 
 
 def now_cs_ticks() -> int:
-    """Return current UTC timestamp formatted as C# DateTime.ToBinary() ticks."""
+    """Return the current UTC timestamp as C# ``DateTime.ToBinary()`` ticks."""
     ticks = int(time.time() * 10_000_000) + _CS_EPOCH_TICKS
     return ticks | _CS_KIND_UTC
 
@@ -30,119 +65,127 @@ def rgba_to_hex(rgba) -> str:
 
 
 class BinaryWriter:
-    def __init__(self):
-        self.buf = bytearray()
+    """Writer backed by :class:`exopy.exolvl.binary.Writer`."""
 
+    def __init__(self):
+        self._w = _Writer()
+
+    # -- port protocol -------------------------------------------------
+    def write(self, data: bytes) -> None:
+        self._w.write(data)
+
+    def getvalue(self) -> bytes:
+        return self._w.getvalue()
+
+    # -- legacy ExoPython API -----------------------------------------
     def write_raw(self, b: bytes):
-        self.buf.extend(b)
+        self._w.write(b)
 
     def write_u8(self, v: int):
-        self.buf.extend(struct.pack("<B", int(v) & 0xFF))
+        write_u8(self._w, v)
 
     def write_bool(self, v: bool):
-        self.write_u8(1 if v else 0)
+        write_bool(self._w, v)
 
     def write_i32(self, v: int):
-        self.buf.extend(struct.pack("<i", int(v)))
+        write_i32(self._w, v)
 
     def write_i64(self, v: int):
-        self.buf.extend(struct.pack("<q", int(v)))
+        write_i64(self._w, v)
 
     def write_f32(self, v: float):
-        self.buf.extend(struct.pack("<f", float(v)))
+        write_f32(self._w, v)
 
     def write_varint(self, v: int):
-        v = int(v)
-        while v >= 0x80:
-            self.write_u8((v & 0x7F) | 0x80)
-            v >>= 7
-        self.write_u8(v)
+        write_varint(self._w, v)
 
     def write_str(self, s: str):
-        raw = str(s).encode("utf-8")
-        self.write_varint(len(raw))
-        self.buf.extend(raw)
+        write_string(self._w, str(s))
 
     def write_bytes(self, b: bytes):
-        self.write_i32(len(b))
-        self.buf.extend(b)
+        write_bytes(self._w, b)
 
     def write_vec2(self, vec):
-        self.write_f32(vec[0])
-        self.write_f32(vec[1])
+        write_f32(self._w, vec[0])
+        write_f32(self._w, vec[1])
 
     def write_color(self, rgba):
         for c in parse_color(rgba):
-            self.write_f32(c)
+            write_f32(self._w, c)
 
     def write_datetime_now(self):
-        self.write_i64(now_cs_ticks())
+        write_i64(self._w, now_cs_ticks())
 
     def write_vec(self, items, fn):
-        self.write_i32(len(items))
+        items = list(items)
+        write_i32(self._w, len(items))
         for item in items:
             fn(item)
 
     def write_option(self, val, fn):
-        if val is None:
-            self.write_bool(False)
-        else:
-            self.write_bool(True)
+        write_bool(self._w, val is not None)
+        if val is not None:
             fn(val)
 
     def to_bytes(self) -> bytes:
-        return bytes(self.buf)
+        return self._w.getvalue()
 
 
 class BinaryReader:
-    def __init__(self, b: bytes):
-        self.b, self.i = b, 0
+    """Reader backed by :class:`exopy.exolvl.binary.Reader`."""
 
+    def __init__(self, b: bytes):
+        self.b = bytes(b)
+        self._r = _Reader(self.b)
+
+    # -- port protocol -------------------------------------------------
+    def read_exact(self, n: int) -> bytes:
+        return self._r.read_exact(n)
+
+    @property
+    def pos(self) -> int:
+        return self._r.pos
+
+    @property
+    def i(self) -> int:
+        return self._r.pos
+
+    # -- legacy ExoPython API -----------------------------------------
     def raw(self, n: int) -> bytes:
-        if self.i + n > len(self.b):
-            raise EOFError("Unexpected end of file")
-        s = self.b[self.i : self.i + n]
-        self.i += n
-        return s
+        return self._r.read_exact(n)
 
     def u8(self) -> int:
-        return self.raw(1)[0]
+        return read_u8(self._r)
 
     def bool(self) -> bool:
-        return self.u8() != 0
+        return read_bool(self._r)
 
     def i32(self) -> int:
-        return struct.unpack("<i", self.raw(4))[0]
+        return read_i32(self._r)
 
     def i64(self) -> int:
-        return struct.unpack("<q", self.raw(8))[0]
+        return read_i64(self._r)
 
     def f32(self) -> float:
-        return round(struct.unpack("<f", self.raw(4))[0], 4)
+        return round(read_f32(self._r), 4)
 
     def vec2(self):
         return (self.f32(), self.f32())
 
     def color(self):
-        return tuple(struct.unpack("<f", self.raw(4))[0] for _ in range(4))
+        return tuple(read_f32(self._r) for _ in range(4))
 
     def varint(self) -> int:
-        v = shift = 0
-        while True:
-            b = self.u8()
-            v |= (b & 0x7F) << shift
-            if not (b & 0x80):
-                return v
-            shift += 7
+        return read_varint(self._r)
 
     def string(self) -> str:
-        return self.raw(self.varint()).decode("utf-8", errors="replace")
+        return read_string(self._r)
 
     def bytes_vec(self) -> bytes:
-        return self.raw(self.i32())
+        return read_bytes(self._r)
 
     def vec(self, fn):
-        return [fn() for _ in range(self.i32())]
+        return read_vec(self._r, lambda _r: fn())
 
     def option(self, fn):
-        return fn() if self.bool() else None
+        return read_option(self._r, lambda _r: fn())
