@@ -1,6 +1,7 @@
 import gzip, hashlib, json, os, secrets, struct, uuid
 from dataclasses import asdict
 from . import _state, scripts, variables, stdlib, types_ext, errors, sounds, replay, merge, exolvl
+from .exolvl import types as p
 from .decompile import decompile, inspect_level
 from .merge import extract_prefab, merge_level
 from .binary import BinaryWriter, now_cs_ticks, parse_color, rgba_to_hex
@@ -73,16 +74,21 @@ class Layer:
             "children": list(self.children),
         }
 
+    def to_port(self) -> p.Layer:
+        return p.Layer(
+            layer_id=p.LayerId(self.layer_id),
+            layer_name=self.layer_name,
+            selected=self.selected,
+            invisible=self.invisible,
+            locked=self.locked,
+            foreground_type=self.foreground_type,
+            parallax=p.Vec2(float(self.parallax[0]), float(self.parallax[1])),
+            fixed_size=self.fixed_size,
+            children=[int(child) for child in self.children],
+        )
+
     def _write_to(self, w: BinaryWriter):
-        w.write_i32(self.layer_id)
-        w.write_str(self.layer_name)
-        w.write_bool(self.selected)
-        w.write_bool(self.invisible)
-        w.write_bool(self.locked)
-        w.write_i32(self.foreground_type)
-        w.write_vec2(self.parallax)
-        w.write_bool(self.fixed_size)
-        w.write_vec(self.children, w.write_i32)
+        self.to_port().write(w)
 
 
 class GameObject:
@@ -326,75 +332,101 @@ class ExoLevel:
         return json.dumps(self.to_dict(), indent=indent)
 
     def to_bytes(self) -> bytes:
-        ver = self.serialization_version
         w = BinaryWriter()
-        w.write_raw(b"NYA^")
-        w.write_i32(ver)
-        w.write_str(self.uuid)
-        w.write_i32(self.level_version)
-        w.write_str(self.name)
-        w.write_str(self.thumbnail)
-        w.write_i64(int(self.creation_ticks) if self.creation_ticks is not None else now_cs_ticks())
-        w.write_i64(int(self.update_ticks) if self.update_ticks is not None else now_cs_ticks())
+        self._to_exolvl().write(w)
+        return w.to_bytes()
+
+    def _to_exolvl(self) -> p.Exolvl:
+        ver = self.serialization_version
+        creation_ticks = int(self.creation_ticks) if self.creation_ticks is not None else now_cs_ticks()
+        update_ticks = int(self.update_ticks) if self.update_ticks is not None else now_cs_ticks()
         author_ms = int(round(float(self.settings.get("AuthorTime", 0.0)) * 1000))
         author_laps = [int(round(float(x) * 1000)) for x in self.settings.get("AuthorLapTimes", [])]
         silver_ms = int(round(float(self.settings.get("Silver", 0.0)) * 1000))
         gold_ms = int(round(float(self.settings.get("Gold", 0.0)) * 1000))
 
-        w.write_i64(author_ms)
-        w.write_vec(author_laps, w.write_i64)
-        w.write_i64(silver_ms)
-        w.write_i64(gold_ms)
-        w.write_i32(self.laps)
-        w.write_bool(self.settings["Private"])
-        w.write_bool(self.nova_level)
-
-        w.write_str(self.uuid)
-        w.write_i32(self.level_version)
-        w.write_bool(self.nova_level)
-        self.legacy_tiles.write(w)
-        w.write_vec(self.objects, lambda o: o._write_to(w))
-        w.write_vec(self.layers, lambda l: l._write_to(w))
-        w.write_vec(self.prefabs, lambda p: p.write(w))
-        w.write_vec(self.brushes, lambda b: b.write(w))
-        w.write_vec(self.patterns, lambda pt: pt.write(w))
-        if ver >= 17:
-            w.write_vec(self.color_palette, w.write_color)
-
-        w.write_i64(author_ms)
-        w.write_vec(author_laps, w.write_i64)
-        w.write_i64(silver_ms)
-        w.write_i64(gold_ms)
-        w.write_i32(self.laps)
-        w.write_bool(self.settings["CenterCamera"])
-        w.write_vec(self.legacy_scripts, w.write_i32)
-        if ver >= 19:
-            w.write_raw(self.unknown2)
-        w.write_vec(self.nova_scripts, lambda s: s._write_to(w, ver))
-        if ver >= 23:
-            w.write_raw(self.unknown3)
-        w.write_vec(self.global_variables, lambda v: v._write_to(w, ver))
-        w.write_str(self.theme)
-        w.write_color(self.custom_bg_color)
-        self.terrain_style.write(w)
-
         music = self.settings["music"]
         if not music:
-            w.write_bool(True)
-            w.write_vec([], w.write_str)
+            default_music, music_ids = True, []
         else:
-            w.write_bool(False)
-            w.write_vec([music] if isinstance(music, str) else list(music), w.write_str)
-        w.write_bool(self.settings["AllowDirectionChange"])
-        w.write_bool(self.settings["DisableReplays"])
-        w.write_bool(self.settings["DisableRevivePads"])
-        w.write_bool(self.settings["DisableStartAnim"])
-        if ver >= 23:
-            w.write_bool(self.settings["EnableSensors"])
-            w.write_bool(self.settings["DisableScreenRotation"])
-        w.write_vec2(self.gravity)
-        self.author_replay.write(w)
-        return w.to_bytes()
+            default_music = False
+            music_ids = [music] if isinstance(music, str) else list(music)
+
+        tiles = self.legacy_tiles
+        terrain = self.terrain_style
+        level_id = uuid.UUID(str(self.uuid))
+        local = p.LocalLevel(
+            serialization_version=ver,
+            level_id=level_id,
+            level_version=self.level_version,
+            level_name=self.name,
+            thumbnail=self.thumbnail,
+            creation_date=types_ext._ticks_to_datetime(creation_ticks),
+            update_date=types_ext._ticks_to_datetime(update_ticks),
+            author_time=types_ext._ms_to_timedelta(author_ms),
+            author_lap_times=[types_ext._ms_to_timedelta(v) for v in author_laps],
+            silver_medal_time=types_ext._ms_to_timedelta(silver_ms),
+            gold_medal_time=types_ext._ms_to_timedelta(gold_ms),
+            laps=self.laps,
+            private=bool(self.settings["Private"]),
+            nova_level=self.nova_level,
+        )
+        data = p.LevelData(
+            level_id=level_id,
+            level_version=self.level_version,
+            nova_level=self.nova_level,
+            under_decoration_tiles=[p.TileId(int(v)) for v in tiles.under_decoration_tiles],
+            background_decoration_tiles=[p.TileId(int(v)) for v in tiles.background_decoration_tiles],
+            terrain_tiles=[p.TileId(int(v)) for v in tiles.terrain_tiles],
+            floating_zone_tiles=[p.TileId(int(v)) for v in tiles.floating_zone_tiles],
+            object_tiles=[p.TileId(int(v)) for v in tiles.object_tiles],
+            foreground_decoration_tiles=[p.TileId(int(v)) for v in tiles.foreground_decoration_tiles],
+            objects=[obj._to_raw_object().to_port() for obj in self.objects],
+            layers=[layer.to_port() for layer in self.layers],
+            prefabs=[prefab.to_port() for prefab in self.prefabs],
+            brushes=[brush.to_port() for brush in self.brushes],
+            patterns=[pattern.to_port() for pattern in self.patterns],
+            color_palette=(
+                [p.Color(*parse_color(c)) for c in self.color_palette] if ver >= 17 else None
+            ),
+            author_time=types_ext._ms_to_timedelta(author_ms),
+            author_lap_times=[types_ext._ms_to_timedelta(v) for v in author_laps],
+            silver_medal_time=types_ext._ms_to_timedelta(silver_ms),
+            gold_medal_time=types_ext._ms_to_timedelta(gold_ms),
+            laps=self.laps,
+            center_camera=bool(self.settings["CenterCamera"]),
+            scripts=[int(s) for s in self.legacy_scripts],
+            unknown2=bytes(self.unknown2),
+            nova_scripts=[script.to_port() for script in self.nova_scripts],
+            unknown3=bytes(self.unknown3),
+            global_variables=[var.to_port() for var in self.global_variables],
+            theme=p.Theme(self.theme),
+            custom_background_color=p.Color(*self.custom_bg_color),
+            unknown1=bytes(terrain.unknown1),
+            custom_terrain_pattern_id=p.PatternId(int(terrain.pattern_id)),
+            custom_terrain_pattern_tiling=p.Vec2(*terrain.pattern_tiling),
+            custom_terrain_pattern_offset=p.Vec2(*terrain.pattern_offset),
+            custom_terrain_color=p.Color(*parse_color(terrain.color)),
+            custom_terrain_secondary_color=p.Color(*parse_color(terrain.secondary_color)),
+            custom_terrain_blend_mode=int(terrain.blend_mode),
+            custom_terrain_border_color=p.Color(*parse_color(terrain.border_color)),
+            custom_terrain_border_thickness=float(terrain.border_thickness),
+            custom_terrain_border_corner_radius=float(terrain.border_corner_radius),
+            custom_terrain_round_reflex_angles=bool(terrain.round_reflex_angles),
+            custom_terrain_round_collider=bool(terrain.round_collider),
+            custom_terrain_friction=float(terrain.friction),
+            default_music=default_music,
+            music_ids=music_ids,
+            allow_direction_change=bool(self.settings["AllowDirectionChange"]),
+            disable_replays=bool(self.settings["DisableReplays"]),
+            disable_revive_pads=bool(self.settings["DisableRevivePads"]),
+            disable_start_animation=bool(self.settings["DisableStartAnim"]),
+            enable_sensors=bool(self.settings["EnableSensors"]),
+            disable_screen_rotation=bool(self.settings["DisableScreenRotation"]),
+            gravity=p.Vec2(float(self.gravity[0]), float(self.gravity[1])),
+        )
+        replay = p.AuthorReplay(bytes(self.author_replay.data))
+        return p.Exolvl(local_level=local, level_data=data, author_replay=replay)
 
     def export(
         self,

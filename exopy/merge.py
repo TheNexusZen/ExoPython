@@ -4,13 +4,11 @@ from typing import Dict, Optional, Tuple
 from . import _state
 from .binary import BinaryReader
 from .constants import DynamicType
-from .decompile import _read_script, _read_var, read_exopy_meta
-from .errors import WrongMagicError
+from .decompile import _script_dict, _var_dict, read_exopy_meta
+from .exolvl import types as p
+from .exolvl.types._schema import ACTION_TYPE_FIELDS
 from .scripts import Action, Activator, CallParameter, FunctionCall, Script
-from .types_ext import (
-    Brush, BrushGrid, LegacyTileLayers, LocalLevel,
-    Pattern, Prefab, RawObject,
-)
+from .types_ext import Brush, BrushGrid, Pattern, Prefab, RawObject
 from .variables import NovaValue, Parameter, Variable
 
 
@@ -64,59 +62,63 @@ def _remap_nova_dict(nv: dict, maps: dict) -> NovaValue:
 
 def _rebuild_action(act: dict, maps: dict) -> Action:
     aid = act["aid"]
-    closed = act["closed"]
-    wait = act["wait"]
-    rn = lambda x: _remap_nova_dict(x, maps)
+    rn = lambda value: _remap_nova_dict(value, maps).to_port()
 
     if aid == 0:
-        sub_acts = [_rebuild_action(a, maps) for a in act["actions"]]
-        cnt = rn(act["count"])
-        return Action(aid, lambda w, ver: (w.write_vec(sub_acts, lambda x: x._write_to(w, ver)), cnt._write_to(w, ver)), wait=wait, closed=closed)
-    if aid == 1:
-        sub_acts = [_rebuild_action(a, maps) for a in act["actions"]]
-        cond = rn(act["condition"])
-        return Action(aid, lambda w, ver: (w.write_vec(sub_acts, lambda x: x._write_to(w, ver)), cond._write_to(w, ver)), wait=wait, closed=closed)
-    if aid == 2:
-        if_acts = [_rebuild_action(a, maps) for a in act["if_actions"]]
-        else_acts = [_rebuild_action(a, maps) for a in act["else_actions"]]
-        cond = rn(act["condition"])
-        return Action(aid, lambda w, ver: (
-            w.write_vec(if_acts, lambda x: x._write_to(w, ver)),
-            w.write_vec(else_acts, lambda x: x._write_to(w, ver)),
-            cond._write_to(w, ver),
-        ), wait=wait, closed=closed)
-    if aid == 9:
-        vid = maps["var"].get(act["var_id"], act["var_id"])
-        val = rn(act["value"]) if act["value"] is not None else None
-        return Action(aid, lambda w, ver: (w.write_i32(vid), w.write_option(val, lambda v: v._write_to(w, ver))), wait=wait, closed=closed)
-    if aid == 10:
-        vid = maps["var"].get(act["var_id"], act["var_id"])
-        return Action(aid, lambda w, ver: w.write_i32(vid), wait=wait, closed=closed)
-    if aid == 47:
-        fid = maps["script"].get(act["fn_id"], act["fn_id"])
-        cparams = [CallParameter(maps["param"].get(pid, pid), rn(val)) for pid, val in act["params"]]
-        fc = FunctionCall(fid, cparams)
-        return Action(aid, lambda w, ver: fc._write_to(w, ver), wait=wait, closed=closed)
-    if aid == 48:
-        vid = maps["var"].get(act["var_id"], act["var_id"])
-        val = rn(act["value"]) if act["value"] is not None else None
-        dur = rn(act["duration"])
-        eas = rn(act["easing"])
-        return Action(aid, lambda w, ver: (w.write_i32(vid), w.write_option(val, lambda v: v._write_to(w, ver)), dur._write_to(w, ver), eas._write_to(w, ver)), wait=wait, closed=closed)
-    if aid == 49:
-        tgt = rn(act["target"])
-        sub_acts = [_rebuild_action(a, maps) for a in act["actions"]]
-        def _write_fe(w, ver):
-            if ver >= 23:
-                w.write_vec(sub_acts, lambda x: x._write_to(w, ver))
-                tgt._write_to(w, ver)
-            else:
-                tgt._write_to(w, ver)
-                w.write_vec(sub_acts, lambda x: x._write_to(w, ver))
-        return Action(aid, _write_fe, wait=wait, closed=closed)
+        fields = {
+            "actions": [_rebuild_action(a, maps).to_port() for a in act["actions"]],
+            "count": rn(act["count"]),
+        }
+    elif aid == 1:
+        fields = {
+            "actions": [_rebuild_action(a, maps).to_port() for a in act["actions"]],
+            "condition": rn(act["condition"]),
+        }
+    elif aid == 2:
+        fields = {
+            "if_actions": [_rebuild_action(a, maps).to_port() for a in act["if_actions"]],
+            "else_actions": [_rebuild_action(a, maps).to_port() for a in act["else_actions"]],
+            "condition": rn(act["condition"]),
+        }
+    elif aid == 9:
+        fields = {
+            "variable": maps["var"].get(act["var_id"], act["var_id"]),
+            "value": rn(act["value"]) if act["value"] is not None else None,
+        }
+    elif aid == 10:
+        fields = {"variable": maps["var"].get(act["var_id"], act["var_id"])}
+    elif aid == 47:
+        fields = {
+            "function": p.FunctionCall(
+                id=maps["script"].get(act["fn_id"], act["fn_id"]),
+                parameters=[
+                    p.CallParameter(
+                        parameter_id=p.ParameterId(maps["param"].get(pid, pid)),
+                        value=rn(value),
+                    )
+                    for pid, value in act["params"]
+                ],
+            ),
+        }
+    elif aid == 48:
+        fields = {
+            "variable": maps["var"].get(act["var_id"], act["var_id"]),
+            "value": rn(act["value"]) if act["value"] is not None else None,
+            "duration": rn(act["duration"]),
+            "easing": rn(act["easing"]),
+        }
+    elif aid == 49:
+        fields = {
+            "actions": [_rebuild_action(a, maps).to_port() for a in act["actions"]],
+            "target_objects": rn(act["target"]),
+        }
+    else:
+        fields = {
+            name: rn(value)
+            for (name, _kind), value in zip(ACTION_TYPE_FIELDS[aid][1], act.get("fields", []))
+        }
 
-    fields = [rn(f) for f in act.get("fields", [])]
-    return Action(aid, lambda w, ver: [f._write_to(w, ver) for f in fields], wait=wait, closed=closed)
+    return Action(p.ActionType(aid, fields), wait=act["wait"], closed=act["closed"])
 
 
 def _parse_raw_level(filepath: str) -> dict:
@@ -124,61 +126,26 @@ def _parse_raw_level(filepath: str) -> dict:
         raw = f.read()
     data = gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
     _, data = read_exopy_meta(data)
-    r = BinaryReader(data)
-    magic = r.raw(4)
-    if magic != b"NYA^":
-        raise WrongMagicError(magic)
-
-    local_lvl = LocalLevel.read(r)
-    ver = local_lvl.serialization_version
-    r.string()
-    r.i32()
-    r.bool()
-    LegacyTileLayers.read(r)
-
-    objects = [RawObject.read(r) for _ in range(r.i32())]
-    layers = []
-    for _ in range(r.i32()):
-        layers.append({
-            "layer_id": r.i32(),
-            "layer_name": r.string(),
-            "selected": r.bool(),
-            "invisible": r.bool(),
-            "locked": r.bool(),
-            "foreground_type": r.i32(),
-            "parallax": r.vec2(),
-            "fixed_size": r.bool(),
-            "children": r.vec(r.i32),
-        })
-
-    prefabs = r.vec(lambda: Prefab.read(r))
-    brushes = r.vec(lambda: Brush.read(r))
-    patterns = r.vec(lambda: Pattern.read(r))
-    if ver >= 17:
-        r.vec(r.color)
-
-    r.i64()
-    r.vec(r.i64)
-    r.i64()
-    r.i64()
-    r.i32()
-    r.bool()
-    r.vec(r.i32)
-    if ver >= 19:
-        r.raw(4)
-    nova_scripts = r.vec(lambda: _read_script(r, ver))
-    if ver >= 23:
-        r.raw(4)
-    global_vars = r.vec(lambda: _read_var(r, ver, is_param=False))
+    level = p.Exolvl.read(BinaryReader(data)).level_data
 
     return {
-        "objects": objects,
-        "layers": layers,
-        "prefabs": prefabs,
-        "brushes": brushes,
-        "patterns": patterns,
-        "nova_scripts": nova_scripts,
-        "global_variables": global_vars,
+        "objects": [RawObject.from_port(obj) for obj in level.objects],
+        "layers": [{
+            "layer_id": layer.layer_id.value,
+            "layer_name": layer.layer_name,
+            "selected": layer.selected,
+            "invisible": layer.invisible,
+            "locked": layer.locked,
+            "foreground_type": layer.foreground_type,
+            "parallax": (round(layer.parallax.x, 4), round(layer.parallax.y, 4)),
+            "fixed_size": layer.fixed_size,
+            "children": list(layer.children),
+        } for layer in level.layers],
+        "prefabs": [Prefab.from_port(prefab) for prefab in level.prefabs],
+        "brushes": [Brush.from_port(brush) for brush in level.brushes],
+        "patterns": [Pattern.from_port(pattern) for pattern in level.patterns],
+        "nova_scripts": [_script_dict(script) for script in level.nova_scripts],
+        "global_variables": [_var_dict(var) for var in level.global_variables],
     }
 
 

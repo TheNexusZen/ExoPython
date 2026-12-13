@@ -5,14 +5,16 @@ import os
 import struct
 import sys
 from dataclasses import asdict
-from . import _state
+from . import _state, types_ext
 from .binary import BinaryReader, rgba_to_hex
-from .constants import TILE_IDS, OBJECT_PROPERTIES
+from .constants import DynamicType, TILE_IDS, OBJECT_PROPERTIES
 from .errors import (
     WrongMagicError,
     InvalidObjectPropertyError,
     InvalidActionTypeError,
 )
+from .exolvl import types as p
+from .exolvl.types._schema import ACTION_TYPE_FIELDS
 from .types_ext import (
     AuthorReplay, Brush, LegacyTileLayers, LocalLevel, Pattern, Prefab, TerrainCopyStyle,
 )
@@ -117,37 +119,50 @@ def _read_prop(r: BinaryReader):
     raise InvalidObjectPropertyError(ptype)
 
 
-def _read_nova(r: BinaryReader, ver: int = 23) -> dict:
-    dt = r.i32()
-    b = r.bool()
-    i = r.i32()
-    f = r.f32()
-    s = r.option(r.string)
-    c = r.color()
-    v = r.vec2()
-    u5 = r.raw(1) if ver >= 19 else b"\x00"
-    il = r.option(lambda: r.vec(r.i32))
-    u6 = r.raw(4) if ver >= 19 else b"\x00\x00\x00\x00"
-    sub = r.option(lambda: r.vec(lambda: _read_nova(r, ver)))
-    return {"dt": dt, "b": b, "i": i, "f": f, "s": s, "c": c, "v": v, "il": il, "sub": sub, "u5": u5, "u6": u6}
+def _nova_dict(value: p.NovaValue) -> dict:
+    return {
+        "dt": value.dynamic_type.value,
+        "b": value.bool_value,
+        "i": value.int_value,
+        "f": round(value.float_value, 4),
+        "s": value.string_value,
+        "c": (value.color_value.r, value.color_value.g, value.color_value.b, value.color_value.a),
+        "v": (round(value.vector_value.x, 4), round(value.vector_value.y, 4)),
+        "il": None if value.int_list_value is None else list(value.int_list_value),
+        "sub": None if value.sub_values is None else [_nova_dict(v) for v in value.sub_values],
+        "u5": value.unknown5,
+        "u6": value.unknown6,
+    }
 
 
-def _fmt_nova(nv: dict) -> str:
+def _fmt_nova(nv: dict, nested: bool = False) -> str:
     dt = nv["dt"]
-    if dt == 0:
-        return repr(nv["b"])
-    if dt == 38:
+    if dt == DynamicType.BoolConstant:
+        return f"exovar.NovaValue.bool({nv['b']!r})" if nested else repr(nv["b"])
+    if dt == DynamicType.IntConstant:
+        return f"exovar.NovaValue.int({nv['i']!r})" if nested else repr(nv["i"])
+    if dt == DynamicType.FloatConstant:
+        return f"exovar.NovaValue.float({nv['f']!r})" if nested else repr(nv["f"])
+    if dt == DynamicType.StringConstant:
+        text = nv["s"] or ""
+        return f"exovar.NovaValue.string({text!r})" if nested else repr(text)
+    if dt == DynamicType.ColorConstant:
+        color = rgba_to_hex(nv["c"])
+        return f"exovar.NovaValue.color({color!r})" if nested else repr(color)
+    if dt == DynamicType.VectorConstant:
+        return f"exovar.NovaValue.vector({nv['v']!r})" if nested else repr(nv["v"])
+    if dt == DynamicType.ObjectSetConstant:
+        items = nv["il"] or []
+        return (
+            f"exovar.NovaValue.object_set({items!r})"
+            if nested
+            else f"exovar.object_set({items!r})"
+        )
+    if dt in (DynamicType.EasingConstant, DynamicType.TransitionConstant):
+        if nested:
+            factory = "easing" if dt == DynamicType.EasingConstant else "transition"
+            return f"exovar.NovaValue.{factory}({nv['i']!r})"
         return repr(nv["i"])
-    if dt == 56:
-        return repr(nv["f"])
-    if dt == 94:
-        return repr(nv["s"] or "")
-    if dt == 99:
-        return repr(rgba_to_hex(nv["c"]))
-    if dt == 103:
-        return repr(nv["v"])
-    if dt == 134:
-        return f"exovar.object_set({nv['il'] or []!r})"
 
     kw = []
     if nv["b"]:
@@ -165,7 +180,7 @@ def _fmt_nova(nv: dict) -> str:
     if nv["il"] is not None:
         kw.append(f"int_list_value={nv['il']!r}")
     if nv["sub"] is not None:
-        subs = ", ".join(_fmt_nova(s) for s in nv["sub"])
+        subs = ", ".join(_fmt_nova(s, nested=True) for s in nv["sub"])
         kw.append(f"sub_values=[{subs}]")
     if nv.get("u5", b"\x00") != b"\x00":
         kw.append(f"unknown5={nv['u5']!r}")
@@ -175,63 +190,45 @@ def _fmt_nova(nv: dict) -> str:
     return f"exovar.value({args})"
 
 
-def _read_action(r: BinaryReader, ver: int = 23) -> dict:
-    aid = r.i32()
-    closed = r.bool()
-    wait = r.bool()
-    rn = lambda: _read_nova(r, ver)
-    ra = lambda: r.vec(lambda: _read_action(r, ver))
-
-    if aid == 0:
-        d = {"actions": ra(), "count": rn()}
-    elif aid == 1:
-        d = {"actions": ra(), "condition": rn()}
-    elif aid == 2:
-        d = {"if_actions": ra(), "else_actions": ra(), "condition": rn()}
-    elif aid == 3:
-        d = {"fields": [rn()]}
-    elif aid == 4:
-        d = {"fields": [rn()]}
-    elif aid in (5, 12, 13, 32):
-        d = {"fields": [rn() for _ in range(5)]}
-    elif aid in (6, 14, 15, 16, 17, 44, 45):
-        d = {"fields": [rn() for _ in range(4)]}
-    elif aid == 7:
-        d = {"fields": [rn() for _ in range(6)]}
-    elif aid == 8:
-        d = {"fields": [rn() for _ in range(7 if ver >= 23 else 6)]}
-    elif aid == 9:
-        d = {"var_id": r.i32(), "value": r.option(rn)}
-    elif aid == 10:
-        d = {"var_id": r.i32()}
-    elif aid in (11, 21, 22, 24, 38, 39, 40, 43, 51, 54, 55, 56):
-        d = {"fields": [rn()]}
-    elif aid in (18, 19, 20, 23, 29, 31, 35, 36, 37, 41, 50, 52):
-        d = {"fields": [rn(), rn()]}
-    elif aid in (25, 27):
-        d = {"fields": []}
-    elif aid in (26, 28, 30, 34, 46, 53):
-        d = {"fields": [rn(), rn(), rn()]}
-    elif aid == 33:
-        d = {"fields": [rn() for _ in range(5 if ver >= 23 else 3)]}
-    elif aid == 42:
-        d = {"fields": [rn() for _ in range(4 if ver >= 23 else 3)]}
-    elif aid == 47:
-        d = {"fn_id": r.i32(), "params": r.vec(lambda: (r.i32(), rn()))}
-    elif aid == 48:
-        d = {"var_id": r.i32(), "value": r.option(rn), "duration": rn(), "easing": rn()}
-    elif aid == 49:
-        if ver >= 23:
-            acts = ra()
-            tgt = rn()
-            d = {"target": tgt, "actions": acts}
-        else:
-            d = {"target": rn(), "actions": ra()}
+def _action_dict(action: p.Action) -> dict:
+    tag = action.action_type.tag
+    fields = action.action_type.fields
+    data = {"aid": tag, "closed": action.closed, "wait": action.wait}
+    if tag == 0:
+        data["actions"] = [_action_dict(a) for a in fields["actions"]]
+        data["count"] = _nova_dict(fields["count"])
+    elif tag == 1:
+        data["actions"] = [_action_dict(a) for a in fields["actions"]]
+        data["condition"] = _nova_dict(fields["condition"])
+    elif tag == 2:
+        data["if_actions"] = [_action_dict(a) for a in fields["if_actions"]]
+        data["else_actions"] = [_action_dict(a) for a in fields["else_actions"]]
+        data["condition"] = _nova_dict(fields["condition"])
+    elif tag == 9:
+        data["var_id"] = fields["variable"]
+        data["value"] = None if fields["value"] is None else _nova_dict(fields["value"])
+    elif tag == 10:
+        data["var_id"] = fields["variable"]
+    elif tag == 47:
+        function = fields["function"]
+        data["fn_id"] = function.id
+        data["params"] = [
+            (param.parameter_id.value, _nova_dict(param.value))
+            for param in function.parameters
+        ]
+    elif tag == 48:
+        data["var_id"] = fields["variable"]
+        data["value"] = None if fields["value"] is None else _nova_dict(fields["value"])
+        data["duration"] = _nova_dict(fields["duration"])
+        data["easing"] = _nova_dict(fields["easing"])
+    elif tag == 49:
+        data["actions"] = [_action_dict(a) for a in fields["actions"]]
+        data["target"] = _nova_dict(fields["target_objects"])
     else:
-        raise InvalidActionTypeError(aid)
-
-    d.update({"aid": aid, "closed": closed, "wait": wait, "ver": ver})
-    return d
+        data["fields"] = [
+            _nova_dict(fields[name]) for name, _kind in ACTION_TYPE_FIELDS[tag][1]
+        ]
+    return data
 
 
 def _emit_actions(acts, target_var: str, indent: str = "", fn_lookup: dict = None) -> list:
@@ -411,30 +408,78 @@ def _emit_actions(acts, target_var: str, indent: str = "", fn_lookup: dict = Non
     return lines
 
 
-def _read_var(r: BinaryReader, ver: int = 23, is_param: bool = False) -> dict:
-    vid = r.i32()
-    name = r.string()
-    stype = r.i32()
-    u4 = r.raw(4) if (ver >= 23 and not is_param) else b"\x00\x00\x00\x00"
-    init = _read_nova(r, ver)
-    return {"id": vid, "name": name, "stype": stype, "init": init, "u4": u4}
-
-
-def _read_script(r: BinaryReader, ver: int = 23) -> dict:
-    sid = r.i32()
-    name = r.string()
-    is_fn = r.bool()
-    act_cnt = r.i32()
-    cond = _read_nova(r, ver)
-    activators = r.vec(lambda: (r.i32(), r.vec(lambda: _read_nova(r, ver))))
-    params = r.vec(lambda: _read_var(r, ver, is_param=True))
-    local_vars = r.vec(lambda: _read_var(r, ver, is_param=False))
-    actions = r.vec(lambda: _read_action(r, ver))
+def _var_dict(value, is_param: bool = False) -> dict:
+    if is_param:
+        return {
+            "id": value.parameter_id.value,
+            "name": value.name,
+            "stype": value.static_type.value,
+            "init": _nova_dict(value.default_value),
+            "u4": b"\x00\x00\x00\x00",
+        }
     return {
-        "id": sid, "name": name, "is_fn": is_fn, "act_cnt": act_cnt,
-        "cond": cond, "activators": activators, "params": params,
-        "vars": local_vars, "actions": actions,
+        "id": value.variable_id.value,
+        "name": value.name,
+        "stype": value.static_type.value,
+        "init": _nova_dict(value.initial_value),
+        "u4": value.unknown4,
     }
+
+
+def _script_dict(script: p.NovaScript) -> dict:
+    return {
+        "id": script.script_id.value,
+        "name": script.script_name,
+        "is_fn": script.is_function,
+        "act_cnt": script.activation_count,
+        "cond": _nova_dict(script.condition),
+        "activators": [
+            (activator.activator_type, [_nova_dict(v) for v in activator.parameters])
+            for activator in script.activation_list
+        ],
+        "params": [_var_dict(param, is_param=True) for param in script.parameters],
+        "vars": [_var_dict(var) for var in script.variables],
+        "actions": [_action_dict(action) for action in script.actions],
+    }
+
+
+def _terrain_style_from_port(level_data: p.LevelData) -> TerrainCopyStyle:
+    return TerrainCopyStyle(
+        unknown1=level_data.unknown1,
+        pattern_id=level_data.custom_terrain_pattern_id.value,
+        pattern_tiling=(
+            round(level_data.custom_terrain_pattern_tiling.x, 4),
+            round(level_data.custom_terrain_pattern_tiling.y, 4),
+        ),
+        pattern_offset=(
+            round(level_data.custom_terrain_pattern_offset.x, 4),
+            round(level_data.custom_terrain_pattern_offset.y, 4),
+        ),
+        color=(
+            level_data.custom_terrain_color.r,
+            level_data.custom_terrain_color.g,
+            level_data.custom_terrain_color.b,
+            level_data.custom_terrain_color.a,
+        ),
+        secondary_color=(
+            level_data.custom_terrain_secondary_color.r,
+            level_data.custom_terrain_secondary_color.g,
+            level_data.custom_terrain_secondary_color.b,
+            level_data.custom_terrain_secondary_color.a,
+        ),
+        blend_mode=level_data.custom_terrain_blend_mode,
+        border_color=(
+            level_data.custom_terrain_border_color.r,
+            level_data.custom_terrain_border_color.g,
+            level_data.custom_terrain_border_color.b,
+            level_data.custom_terrain_border_color.a,
+        ),
+        border_thickness=round(level_data.custom_terrain_border_thickness, 4),
+        border_corner_radius=round(level_data.custom_terrain_border_corner_radius, 4),
+        round_reflex_angles=level_data.custom_terrain_round_reflex_angles,
+        round_collider=level_data.custom_terrain_round_collider,
+        friction=round(level_data.custom_terrain_friction, 4),
+    )
 
 
 def inspect_level(filepath: str) -> dict:
@@ -443,102 +488,101 @@ def inspect_level(filepath: str) -> dict:
 
     data = gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
     exopy_meta, data = read_exopy_meta(data)
-    r = BinaryReader(data)
-    magic = r.raw(4)
-    if magic != b"NYA^":
-        raise WrongMagicError(magic)
-
-    local_lvl = LocalLevel.read(r)
-    ver = local_lvl.serialization_version
-    ld_uuid = r.string()
-    ld_ver = r.i32()
-    ld_nova = r.bool()
-    legacy_tiles = LegacyTileLayers.read(r)
+    exolvl = p.Exolvl.read(BinaryReader(data))
+    local = exolvl.local_level
+    level = exolvl.level_data
 
     objects = []
-    for _ in range(r.i32()):
-        eid, tid = r.i32(), r.i32()
-        prefab_eid, prefab_id = r.i32(), r.i32()
-        pos, scale, rot, tag = r.vec2(), r.vec2(), r.f32(), r.string()
-        props = dict(r.vec(lambda: _read_prop(r)))
-        layer = r.i32()
-        in_group = r.i32()
-        group_members = r.vec(r.i32)
+    for obj in level.objects:
+        props = dict(types_ext.from_port_props(obj.properties))
+        if obj.tag == "__EXOPY_META__" and props.get("Text", "").startswith("EXOPY|"):
+            continue
         objects.append({
-            "entity_id": eid,
-            "tile_id": tid,
-            "tile_name": _ID_TO_TILE.get(tid, str(tid)),
-            "prefab_entity_id": prefab_eid,
-            "prefab_id": prefab_id,
-            "position": list(pos),
-            "scale": list(scale),
-            "rotation": rot,
-            "tag": tag,
+            "entity_id": obj.entity_id.value,
+            "tile_id": obj.tile_id.value,
+            "tile_name": _ID_TO_TILE.get(obj.tile_id.value, str(obj.tile_id.value)),
+            "prefab_entity_id": obj.prefab_entity_id.value,
+            "prefab_id": obj.prefab_id.value,
+            "position": [round(obj.position.x, 4), round(obj.position.y, 4)],
+            "scale": [round(obj.scale.x, 4), round(obj.scale.y, 4)],
+            "rotation": round(obj.rotation, 4),
+            "tag": obj.tag,
             "properties": props,
-            "in_layer": layer,
-            "in_group": in_group,
-            "group_members": group_members,
+            "in_layer": obj.in_layer.value,
+            "in_group": obj.in_group,
+            "group_members": list(obj.group_members),
         })
 
-    layers = []
-    for _ in range(r.i32()):
-        layers.append({
-            "layer_id": r.i32(),
-            "layer_name": r.string(),
-            "selected": r.bool(),
-            "invisible": r.bool(),
-            "locked": r.bool(),
-            "foreground_type": r.i32(),
-            "parallax": list(r.vec2()),
-            "fixed_size": r.bool(),
-            "children": r.vec(r.i32),
-        })
+    layers = [{
+        "layer_id": layer.layer_id.value,
+        "layer_name": layer.layer_name,
+        "selected": layer.selected,
+        "invisible": layer.invisible,
+        "locked": layer.locked,
+        "foreground_type": layer.foreground_type,
+        "parallax": [round(layer.parallax.x, 4), round(layer.parallax.y, 4)],
+        "fixed_size": layer.fixed_size,
+        "children": list(layer.children),
+    } for layer in level.layers]
 
     prefabs = [
-        {"prefab_id": pf.prefab_id, "image_bytes": len(pf.prefab_image_data), "items": [asdict(i) for i in pf.items]}
-        for pf in r.vec(lambda: Prefab.read(r))
+        {
+            "prefab_id": prefab.prefab_id.value,
+            "image_bytes": len(prefab.prefab_image_data.data),
+            "items": [asdict(item) for item in Prefab.from_port(prefab).items],
+        }
+        for prefab in level.prefabs
     ]
-    brushes = [asdict(b) for b in r.vec(lambda: Brush.read(r))]
+    brushes = [asdict(Brush.from_port(brush)) for brush in level.brushes]
     patterns = [
-        {"pattern_id": pt.pattern_id, "frame_sizes": [len(fr) for fr in pt.pattern_frames]}
-        for pt in r.vec(lambda: Pattern.read(r))
+        {
+            "pattern_id": pattern.pattern_id.value,
+            "frame_sizes": [len(frame.data) for frame in pattern.pattern_frames],
+        }
+        for pattern in level.patterns
     ]
-    color_palette = [rgba_to_hex(c) for c in r.vec(r.color)] if ver >= 17 else None
+    color_palette = (
+        [rgba_to_hex((c.r, c.g, c.b, c.a)) for c in level.color_palette]
+        if level.color_palette is not None
+        else None
+    )
 
-    ld_author_time = r.i64()
-    ld_author_laps = r.vec(r.i64)
-    ld_silver = r.i64()
-    ld_gold = r.i64()
-    ld_laps = r.i32()
-    center_camera = r.bool()
-    legacy_scripts = r.vec(r.i32)
-    unknown2 = list(r.raw(4)) if ver >= 19 else None
-    nova_scripts = r.vec(lambda: _read_script(r, ver))
-    unknown3 = list(r.raw(4)) if ver >= 23 else None
-    global_vars = r.vec(lambda: _read_var(r, ver, is_param=False))
-    theme = r.string()
-    custom_bg_color = rgba_to_hex(r.color())
-    terrain_style = asdict(TerrainCopyStyle.read(r))
+    local_lvl = LocalLevel(
+        serialization_version=local.serialization_version,
+        level_id=str(local.level_id),
+        level_version=local.level_version,
+        level_name=local.level_name,
+        thumbnail=local.thumbnail,
+        creation_date_ticks=types_ext._datetime_to_ticks(local.creation_date),
+        update_date_ticks=types_ext._datetime_to_ticks(local.update_date),
+        author_time=types_ext._timedelta_to_ms(local.author_time),
+        author_lap_times=[types_ext._timedelta_to_ms(t) for t in local.author_lap_times],
+        silver_medal_time=types_ext._timedelta_to_ms(local.silver_medal_time),
+        gold_medal_time=types_ext._timedelta_to_ms(local.gold_medal_time),
+        laps=local.laps,
+        private=local.private,
+        nova_level=local.nova_level,
+    )
+    legacy_tiles = LegacyTileLayers(
+        under_decoration_tiles=[t.value for t in level.under_decoration_tiles],
+        background_decoration_tiles=[t.value for t in level.background_decoration_tiles],
+        terrain_tiles=[t.value for t in level.terrain_tiles],
+        floating_zone_tiles=[t.value for t in level.floating_zone_tiles],
+        object_tiles=[t.value for t in level.object_tiles],
+        foreground_decoration_tiles=[t.value for t in level.foreground_decoration_tiles],
+    )
+    terrain_style = asdict(_terrain_style_from_port(level))
     terrain_style["unknown1"] = list(terrain_style["unknown1"])
-    default_music = r.bool()
-    music_ids = r.vec(r.string)
-    allow_direction_change = r.bool()
-    disable_replays = r.bool()
-    disable_revive_pads = r.bool()
-    disable_start_anim = r.bool()
-    enable_sensors = r.bool() if ver >= 23 else False
-    disable_screen_rotation = r.bool() if ver >= 23 else False
-    gravity = list(r.vec2())
-    replay = AuthorReplay.read(r) if r.i + 4 <= len(r.b) else AuthorReplay()
+    replay = AuthorReplay(data=exolvl.author_replay.data)
     parsed_replay = replay.parse()
 
     return {
         "exopy_meta": exopy_meta,
         "local_level": asdict(local_lvl),
         "level_data": {
-            "level_id": ld_uuid,
-            "level_version": ld_ver,
-            "nova_level": ld_nova,
+            "level_id": str(level.level_id),
+            "level_version": level.level_version,
+            "nova_level": level.nova_level,
             "legacy_tiles": asdict(legacy_tiles),
             "objects": objects,
             "layers": layers,
@@ -546,29 +590,34 @@ def inspect_level(filepath: str) -> dict:
             "brushes": brushes,
             "patterns": patterns,
             "color_palette": color_palette,
-            "author_time": ld_author_time,
-            "author_lap_times": ld_author_laps,
-            "silver_medal_time": ld_silver,
-            "gold_medal_time": ld_gold,
-            "laps": ld_laps,
-            "center_camera": center_camera,
-            "scripts": legacy_scripts,
-            "unknown2": unknown2,
-            "nova_scripts": nova_scripts,
-            "unknown3": unknown3,
-            "global_variables": global_vars,
-            "theme": theme,
-            "custom_background_color": custom_bg_color,
+            "author_time": types_ext._timedelta_to_ms(level.author_time),
+            "author_lap_times": [types_ext._timedelta_to_ms(t) for t in level.author_lap_times],
+            "silver_medal_time": types_ext._timedelta_to_ms(level.silver_medal_time),
+            "gold_medal_time": types_ext._timedelta_to_ms(level.gold_medal_time),
+            "laps": level.laps,
+            "center_camera": level.center_camera,
+            "scripts": list(level.scripts),
+            "unknown2": list(level.unknown2),
+            "nova_scripts": [_script_dict(script) for script in level.nova_scripts],
+            "unknown3": list(level.unknown3),
+            "global_variables": [_var_dict(var) for var in level.global_variables],
+            "theme": level.theme.value,
+            "custom_background_color": rgba_to_hex((
+                level.custom_background_color.r,
+                level.custom_background_color.g,
+                level.custom_background_color.b,
+                level.custom_background_color.a,
+            )),
             "terrain_copy_style": terrain_style,
-            "default_music": default_music,
-            "music_ids": music_ids,
-            "allow_direction_change": allow_direction_change,
-            "disable_replays": disable_replays,
-            "disable_revive_pads": disable_revive_pads,
-            "disable_start_animation": disable_start_anim,
-            "enable_sensors": enable_sensors,
-            "disable_screen_rotation": disable_screen_rotation,
-            "gravity": gravity,
+            "default_music": level.default_music,
+            "music_ids": list(level.music_ids),
+            "allow_direction_change": level.allow_direction_change,
+            "disable_replays": level.disable_replays,
+            "disable_revive_pads": level.disable_revive_pads,
+            "disable_start_animation": level.disable_start_animation,
+            "enable_sensors": level.enable_sensors,
+            "disable_screen_rotation": level.disable_screen_rotation,
+            "gravity": [round(level.gravity.x, 4), round(level.gravity.y, 4)],
         },
         "author_replay": {
             "byte_length": len(replay.data),
@@ -593,43 +642,39 @@ def decompile(
     exopy_meta, data = read_exopy_meta(data)
     gen = _state.generator_mode if generator_mode is None else bool(generator_mode)
     is_obf = bool(exopy_meta and exopy_meta.get("obfuscated"))
-    r = BinaryReader(data)
-    magic = r.raw(4)
-    if magic != b"NYA^":
-        raise WrongMagicError(magic)
-
-    local_lvl = LocalLevel.read(r)
+    exolvl = p.Exolvl.read(BinaryReader(data))
+    local_lvl = exolvl.local_level
+    level_data = exolvl.level_data
     ver = local_lvl.serialization_version
-    uid = local_lvl.level_id
+    uid = str(local_lvl.level_id)
     lver = local_lvl.level_version
     name = local_lvl.level_name
     thumb = local_lvl.thumbnail
-    creation_ticks = local_lvl.creation_date_ticks
-    update_ticks = local_lvl.update_date_ticks
-    author_ms = local_lvl.author_time
-    author_laps = local_lvl.author_lap_times
-    silver_ms = local_lvl.silver_medal_time
-    gold_ms = local_lvl.gold_medal_time
+    creation_ticks = types_ext._datetime_to_ticks(local_lvl.creation_date)
+    update_ticks = types_ext._datetime_to_ticks(local_lvl.update_date)
+    author_ms = types_ext._timedelta_to_ms(local_lvl.author_time)
+    author_laps = [types_ext._timedelta_to_ms(t) for t in local_lvl.author_lap_times]
+    silver_ms = types_ext._timedelta_to_ms(local_lvl.silver_medal_time)
+    gold_ms = types_ext._timedelta_to_ms(local_lvl.gold_medal_time)
     laps = max(1, min(10, local_lvl.laps))
     private = local_lvl.private
     nova_lvl = local_lvl.nova_level
 
-    r.string()
-    r.i32()
-    r.bool()
-    legacy_tiles = LegacyTileLayers.read(r)
+    legacy_tiles = LegacyTileLayers(
+        under_decoration_tiles=[t.value for t in level_data.under_decoration_tiles],
+        background_decoration_tiles=[t.value for t in level_data.background_decoration_tiles],
+        terrain_tiles=[t.value for t in level_data.terrain_tiles],
+        floating_zone_tiles=[t.value for t in level_data.floating_zone_tiles],
+        object_tiles=[t.value for t in level_data.object_tiles],
+        foreground_decoration_tiles=[t.value for t in level_data.foreground_decoration_tiles],
+    )
 
     objects = []
-    for _ in range(r.i32()):
-        eid, tid = r.i32(), r.i32()
-        prefab_eid, prefab_id = r.i32(), r.i32()
-        pos, scale, rot, tag = r.vec2(), r.vec2(), r.f32(), r.string()
-        props = dict(r.vec(lambda: _read_prop(r)))
-        layer = r.i32()
-        in_group = r.i32()
-        group_members = r.vec(r.i32)
+    for obj in level_data.objects:
+        props = dict(types_ext.from_port_props(obj.properties))
+        tag = obj.tag
         if tag == "__EXOPY_META__" and "Text" in props and props["Text"].startswith("EXOPY|"):
-            parts = dict(p.split("=", 1) for p in props["Text"].split("|")[1:] if "=" in p)
+            parts = dict(part.split("=", 1) for part in props["Text"].split("|")[1:] if "=" in part)
             exopy_meta = {
                 "source": "object",
                 "compiled_by_exopy": True,
@@ -641,22 +686,49 @@ def decompile(
             if exopy_meta["obfuscated"]:
                 is_obf = True
             continue
-        objects.append((eid, tid, prefab_eid, prefab_id, pos, scale, rot, tag, props, layer, in_group, group_members))
+        objects.append((
+            obj.entity_id.value,
+            obj.tile_id.value,
+            obj.prefab_entity_id.value,
+            obj.prefab_id.value,
+            (round(obj.position.x, 4), round(obj.position.y, 4)),
+            (round(obj.scale.x, 4), round(obj.scale.y, 4)),
+            round(obj.rotation, 4),
+            tag,
+            props,
+            obj.in_layer.value,
+            obj.in_group,
+            list(obj.group_members),
+        ))
 
-    layers = []
-    for _ in range(r.i32()):
-        lid, lname = r.i32(), r.string()
-        sel, inv, lock = r.bool(), r.bool(), r.bool()
-        fg, plx = r.i32(), r.vec2()
-        fixed = r.bool()
-        r.vec(r.i32)
-        layers.append((lid, lname, sel, inv, lock, fg, plx, fixed))
+    layers = [(
+        layer.layer_id.value,
+        layer.layer_name,
+        layer.selected,
+        layer.invisible,
+        layer.locked,
+        layer.foreground_type,
+        (round(layer.parallax.x, 4), round(layer.parallax.y, 4)),
+        layer.fixed_size,
+    ) for layer in level_data.layers]
 
-    prefabs, brushes, patterns, color_palette = [], [], [], []
-    legacy_scripts, nova_scripts, global_vars = [], [], []
-    terrain_style = TerrainCopyStyle()
-    author_replay = AuthorReplay()
-    theme, gravity = "Mountains", (0.0, -75.0)
+    prefabs = [Prefab.from_port(prefab) for prefab in level_data.prefabs]
+    brushes = [Brush.from_port(brush) for brush in level_data.brushes]
+    patterns = [Pattern.from_port(pattern) for pattern in level_data.patterns]
+    color_palette = (
+        [(c.r, c.g, c.b, c.a) for c in level_data.color_palette]
+        if level_data.color_palette is not None
+        else []
+    )
+    legacy_scripts = list(level_data.scripts)
+    nova_scripts = [_script_dict(script) for script in level_data.nova_scripts]
+    global_vars = [_var_dict(var) for var in level_data.global_variables]
+    terrain_style = _terrain_style_from_port(level_data)
+    author_replay = AuthorReplay(data=exolvl.author_replay.data)
+    theme = level_data.theme.value.capitalize()
+    gravity = (round(level_data.gravity.x, 4), round(level_data.gravity.y, 4))
+    tail_note = None
+
     lvl_settings = {
         "uuid": uid,
         "Private": private,
@@ -677,59 +749,30 @@ def decompile(
         lvl_settings["Silver"] = round(silver_ms / 1000.0, 3)
     if gold_ms:
         lvl_settings["Gold"] = round(gold_ms / 1000.0, 3)
-    tail_note = None
-
-    try:
-        prefabs = r.vec(lambda: Prefab.read(r))
-        brushes = r.vec(lambda: Brush.read(r))
-        patterns = r.vec(lambda: Pattern.read(r))
-        if ver >= 17:
-            color_palette = r.vec(r.color)
-            if color_palette:
-                lvl_settings["ColorPalette"] = [rgba_to_hex(c) for c in color_palette]
-
-        r.i64()
-        r.vec(r.i64)
-        r.i64()
-        r.i64()
-        r.i32()
-        lvl_settings["CenterCamera"] = r.bool()
-        legacy_scripts = r.vec(r.i32)
-        if ver >= 19:
-            u2 = r.raw(4)
-            if u2 != b"\x00\x00\x00\x00":
-                lvl_settings["_Unknown2"] = u2
-        nova_scripts = r.vec(lambda: _read_script(r, ver))
-        if ver >= 23:
-            u3 = r.raw(4)
-            if u3 != b"\x00\x00\x00\x00":
-                lvl_settings["_Unknown3"] = u3
-        global_vars = r.vec(lambda: _read_var(r, ver, is_param=False))
-
-        raw_theme = r.string().strip().lower()
-        theme = raw_theme.capitalize() if raw_theme in ("mountains", "halloween", "christmas", "custom") else "Mountains"
-        bg_col = rgba_to_hex(r.color())
-        if theme == "Custom":
-            lvl_settings["CustomBackgroundColor"] = bg_col
-        terrain_style = TerrainCopyStyle.read(r)
-
-        default_music = r.bool()
-        music_ids = r.vec(r.string)
-        if not default_music and music_ids:
-            lvl_settings["music"] = music_ids[0] if len(music_ids) == 1 else music_ids
-
-        lvl_settings["AllowDirectionChange"] = r.bool()
-        lvl_settings["DisableReplays"] = r.bool()
-        lvl_settings["DisableRevivePads"] = r.bool()
-        lvl_settings["DisableStartAnim"] = r.bool()
-        if ver >= 23:
-            lvl_settings["EnableSensors"] = r.bool()
-            lvl_settings["DisableScreenRotation"] = r.bool()
-        gravity = r.vec2()
-        if r.i + 4 <= len(r.b):
-            author_replay = AuthorReplay.read(r)
-    except Exception as e:
-        tail_note = f"Partial tail parse ({e})"
+    if color_palette:
+        lvl_settings["ColorPalette"] = [rgba_to_hex(c) for c in color_palette]
+    lvl_settings["CenterCamera"] = level_data.center_camera
+    if level_data.unknown2 != b"\x00\x00\x00\x00":
+        lvl_settings["_Unknown2"] = level_data.unknown2
+    if level_data.unknown3 != b"\x00\x00\x00\x00":
+        lvl_settings["_Unknown3"] = level_data.unknown3
+    if theme == "Custom":
+        lvl_settings["CustomBackgroundColor"] = rgba_to_hex((
+            level_data.custom_background_color.r,
+            level_data.custom_background_color.g,
+            level_data.custom_background_color.b,
+            level_data.custom_background_color.a,
+        ))
+    if not level_data.default_music and level_data.music_ids:
+        lvl_settings["music"] = (
+            level_data.music_ids[0] if len(level_data.music_ids) == 1 else list(level_data.music_ids)
+        )
+    lvl_settings["AllowDirectionChange"] = level_data.allow_direction_change
+    lvl_settings["DisableReplays"] = level_data.disable_replays
+    lvl_settings["DisableRevivePads"] = level_data.disable_revive_pads
+    lvl_settings["DisableStartAnim"] = level_data.disable_start_animation
+    lvl_settings["EnableSensors"] = level_data.enable_sensors
+    lvl_settings["DisableScreenRotation"] = level_data.disable_screen_rotation
 
     base_name = os.path.splitext(os.path.basename(filepath))[0]
     if out_py is None:
@@ -879,7 +922,7 @@ def decompile(
             if sc["is_fn"]:
                 fn_lookup[sc["id"]] = {
                     "var": sv,
-                    "param_ids": [p["id"] for p in sc["params"]],
+                    "param_ids": [param["id"] for param in sc["params"]],
                 }
 
         ordered_scripts = [e for e in script_entries if e[1]["is_fn"]] + [
@@ -898,10 +941,10 @@ def decompile(
             if sc["is_fn"]:
                 lines.append(f"{sv}.script_id = {sc['id']}")
             for act_t, act_p in sc["activators"]:
-                p_args = ", ".join(_fmt_nova(p) for p in act_p)
+                p_args = ", ".join(_fmt_nova(param) for param in act_p)
                 lines.append(f"{sv}.on({act_t}{', ' + p_args if p_args else ''})")
-            for p in sc["params"]:
-                lines.append(f"{sv}.parameters.append(exovar.Parameter({p['id']}, {p['name']!r}, {p['stype']}, {_fmt_nova(p['init'])}))")
+            for param in sc["params"]:
+                lines.append(f"{sv}.parameters.append(exovar.Parameter({param['id']}, {param['name']!r}, {param['stype']}, {_fmt_nova(param['init'])}))")
             for lv in sc["vars"]:
                 u4_arg = f", unknown4={lv['u4']!r}" if lv.get("u4", b"\x00\x00\x00\x00") != b"\x00\x00\x00\x00" else ""
                 lines.append(f"{sv}.variables.append(exovar.Variable({lv['id']}, {lv['name']!r}, {lv['stype']}, {_fmt_nova(lv['init'])}{u4_arg}))")

@@ -107,8 +107,16 @@ def _to_port_prop(name: str, value) -> p.ObjectProperty:
     return p.ObjectProperty(tag, port_value)
 
 
+def from_port_props(props) -> List[Tuple[str, object]]:
+    return [_from_port_prop(prop) for prop in props]
+
+
+def to_port_props(props) -> List[p.ObjectProperty]:
+    return [_to_port_prop(name, value) for name, value in props]
+
+
 def read_prop_list(r: BinaryReader) -> List[Tuple[str, object]]:
-    return [_from_port_prop(prop) for prop in read_vec(r, p.ObjectProperty.read)]
+    return from_port_props(read_vec(r, p.ObjectProperty.read))
 
 
 def write_prop_list(w: BinaryWriter, props: List[Tuple[str, object]]):
@@ -183,8 +191,7 @@ class Brush:
     objects: List[BrushObject] = field(default_factory=list)
 
     @classmethod
-    def read(cls, r: BinaryReader) -> "Brush":
-        brush = p.Brush.read(r)
+    def from_port(cls, brush: p.Brush) -> "Brush":
         return cls(
             brush_id=brush.brush_id.value,
             spread=_vec(brush.spread),
@@ -193,14 +200,21 @@ class Brush:
             objects=[BrushObject.from_port(obj) for obj in brush.objects],
         )
 
-    def write(self, w: BinaryWriter):
-        p.Brush(
+    @classmethod
+    def read(cls, r: BinaryReader) -> "Brush":
+        return cls.from_port(p.Brush.read(r))
+
+    def to_port(self) -> p.Brush:
+        return p.Brush(
             brush_id=p.BrushId(self.brush_id),
             spread=p.Vec2(float(self.spread[0]), float(self.spread[1])),
             frequency=self.frequency,
             grid=p.BrushGrid(self.grid.x, self.grid.y),
             objects=[obj.to_port() for obj in self.objects],
-        ).write(w)
+        )
+
+    def write(self, w: BinaryWriter):
+        self.to_port().write(w)
 
 
 @dataclass
@@ -209,18 +223,24 @@ class Pattern:
     pattern_frames: List[bytes] = field(default_factory=list)
 
     @classmethod
-    def read(cls, r: BinaryReader) -> "Pattern":
-        pattern = p.Pattern.read(r)
+    def from_port(cls, pattern: p.Pattern) -> "Pattern":
         return cls(
             pattern_id=pattern.pattern_id.value,
             pattern_frames=[bytes(frame.data) for frame in pattern.pattern_frames],
         )
 
-    def write(self, w: BinaryWriter):
-        p.Pattern(
+    @classmethod
+    def read(cls, r: BinaryReader) -> "Pattern":
+        return cls.from_port(p.Pattern.read(r))
+
+    def to_port(self) -> p.Pattern:
+        return p.Pattern(
             pattern_id=p.PatternId(self.pattern_id),
             pattern_frames=[p.Image(bytes(frame)) for frame in self.pattern_frames],
-        ).write(w)
+        )
+
+    def write(self, w: BinaryWriter):
+        self.to_port().write(w)
 
 
 @dataclass
@@ -286,20 +306,26 @@ class Prefab:
     items: List[RawObject] = field(default_factory=list)
 
     @classmethod
-    def read(cls, r: BinaryReader) -> "Prefab":
-        prefab = p.Prefab.read(r)
+    def from_port(cls, prefab: p.Prefab) -> "Prefab":
         return cls(
             prefab_id=prefab.prefab_id.value,
             prefab_image_data=bytes(prefab.prefab_image_data.data),
             items=[RawObject.from_port(item) for item in prefab.items],
         )
 
-    def write(self, w: BinaryWriter):
-        p.Prefab(
+    @classmethod
+    def read(cls, r: BinaryReader) -> "Prefab":
+        return cls.from_port(p.Prefab.read(r))
+
+    def to_port(self) -> p.Prefab:
+        return p.Prefab(
             prefab_id=p.PrefabId(self.prefab_id),
             prefab_image_data=p.Image(bytes(self.prefab_image_data)),
             items=[item.to_port() for item in self.items],
-        ).write(w)
+        )
+
+    def write(self, w: BinaryWriter):
+        self.to_port().write(w)
 
 
 @dataclass
