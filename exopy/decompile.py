@@ -796,6 +796,8 @@ def decompile(
 
     for lid, lname, sel, inv, lock, fg, plx, fixed in layers:
         if lid == 1:
+            if lname != "Layer 1":
+                lines.append(f"Level.layers[0].layer_name = {lname!r}")
             if sel or inv or lock or fixed or fg != 0 or plx != (0.0, 0.0):
                 lines.append(
                     f"Level.layers[0].selected, Level.layers[0].invisible, Level.layers[0].locked, "
@@ -869,7 +871,7 @@ def decompile(
         lines.append("")
 
     # --- Objects ---
-    for eid, tid, prefab_eid, prefab_id, pos, scale, rot, tag, props, layer, in_group, group_members in objects:
+    for obj_index, (eid, tid, prefab_eid, prefab_id, pos, scale, rot, tag, props, layer, in_group, group_members) in enumerate(objects):
         tile_arg = repr(_ID_TO_TILE[tid]) if tid in _ID_TO_TILE else str(tid)
         cfg = {}
         if scale != (1.0, 1.0):
@@ -895,10 +897,16 @@ def decompile(
                     cfg["Box"] = box
                     continue
             cfg[pk] = pv
+        var = f"obj_{obj_index + 1}"
+        call = f"exo.CreateObj({tile_arg}, {pos})"
         if cfg:
-            lines.append(f"exo.CreateObj({tile_arg}, {pos}).settings({cfg!r}).pack()")
-        else:
-            lines.append(f"exo.CreateObj({tile_arg}, {pos}).pack()")
+            call += f".settings({cfg!r})"
+        lines.append(f"{var} = {call}")
+        lines.append(f"{var}.entity_id = {eid}")
+        lines.append(f"{var}.pack()")
+
+    if objects:
+        lines.append(f"Level._eid = {max(obj[0] for obj in objects) + 1}")
 
     if global_vars:
         lines.append("")
