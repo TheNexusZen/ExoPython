@@ -15,7 +15,12 @@ dependencies = []
 image = ["Pillow>=9.0.0"]
 
 [tool.setuptools]
-packages = ["exopython"]
+packages = [
+    "exopython",
+    "exopython.exolvl",
+    "exopython.exolvl.types",
+    "exopython.exolvl.types.novascript",
+]
 
 [tool.setuptools.package-dir]
 exopython = "exopy"

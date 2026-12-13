@@ -114,6 +114,31 @@ python -m exopy --audio song.wav song_script.py --sound blip --polyphony 2
 
 ---
 
+## Faithful Rust `exolvl` port
+
+The package also ships a 1:1 Python port of the Rust
+[`exolvl`](https://github.com/sillisia/exolvl) crate as `exopython.exolvl`.
+It is a low-level, byte-for-byte compatible reader/writer for the whole
+`.exolvl` format, including NovaScript actions, legacy scripts, brushes,
+prefabs, patterns, and fields the library does not understand.
+
+```python
+from exopython import exolvl
+
+level = exolvl.load("my_level.exolvl")   # handles the game's gzip
+print(level.local_level.level_name)
+
+level.local_level.level_name = "Renamed"
+exolvl.save("renamed.exolvl", level)
+```
+
+Unlike the high-level `exopy` builder API, `exolvl` mirrors the Rust types
+one-to-one (`Exolvl`, `LevelData`, `NovaScript`, `ActionType`, ...), which is
+useful when you need exact control or want to inspect a file without
+re-encoding it.
+
+---
+
 ## License
 
 MIT
